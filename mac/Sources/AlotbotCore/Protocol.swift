@@ -37,12 +37,15 @@ public struct Live: Codable, Equatable, Sendable {
     public init(botId: String, text: String) { self.botId = botId; self.text = text }
 }
 
-/// A call listening to a meeting: its app, and whether bots whisper in text or aloud.
+/// A call listening to a meeting: its app, and whether bots whisper in text or aloud. `meet`: a bot joined it as a
+/// participant (a Google Meet), and `status` says how that is going.
 public struct MeetingState: Codable, Equatable, Sendable {
     public var app: String
     /// "text" or "voice"
     public var whisper: String
-    public init(app: String, whisper: String) { self.app = app; self.whisper = whisper }
+    public var meet: Bool?
+    public var status: String?
+    public init(app: String, whisper: String, meet: Bool? = nil, status: String? = nil) { self.app = app; self.whisper = whisper; self.meet = meet; self.status = status }
     public var aloud: Bool { whisper == "voice" }
 }
 

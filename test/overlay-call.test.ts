@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BotLink, STUCK_SPEAKING_MS, USER } from '../public/core.js';
-import { gaze, overlayMarkdown, TASK_TOOLS, tasksText } from '../src/overlay/call.ts';
+import { gaze, MEET_TOOL_NAMES, namesBot, overlayMarkdown, TASK_TOOLS, tasksText } from '../src/overlay/call.ts';
 import { TaskBoard } from '../src/overlay/tasks.ts';
 import { bot, hostSays, reply, setup } from './overlay-fakes.ts';
 import fs from 'node:fs';
@@ -915,4 +915,81 @@ test('switching what you share, stopping, and sharing outside a call', async () 
   // A new call starts unshared.
   const again = await twoBots();
   assert.equal(again.call.screen, null);
+});
+
+// ---------- a bot in a Google Meet ----------
+
+test('namesBot: the bot\'s name as a word of its own, any case, even with odd characters', () => {
+  assert.equal(namesBot('Bot A, what do you think?', 'Bot A'), true);
+  assert.equal(namesBot('so, bot a.', 'Bot A'), true);
+  assert.equal(namesBot('Robot Ana said', 'Bot A'), false);
+  assert.equal(namesBot('Ani?', 'Ani'), true);
+  assert.equal(namesBot('Animal', 'Ani'), false);
+  assert.equal(namesBot('ask (C++) now', 'C++'), true, 'regex characters in a name are plain text');
+  assert.equal(namesBot('ask cxx now', 'C++'), false);
+  assert.equal(namesBot('Bot AB is here', 'Bot A'), false);
+  assert.equal(namesBot('anything', '  '), false);
+});
+
+async function inMeet() {
+  const h = setup();
+  h.call.joinWith([A], [A, B], null, { meeting: { app: 'Google Meet', meet: true } });
+  await h.ready('a');
+  return h;
+}
+
+test('in a Google Meet the bot is a participant: it speaks aloud, is told everyone hears it, and the view shows the join status', async () => {
+  const h = await inMeet();
+  assert.equal(h.call.kind, 'meeting');
+  assert.equal(h.call.textOnly, false);
+  h.call.meetStatus = 'In the meeting';
+  assert.deepEqual(h.call.overlayView().meeting, { app: 'Google Meet', whisper: 'voice', meet: true, status: 'In the meeting' });
+  const ins = h.ws('a').lastSession().instructions;
+  assert.match(ins, /# You joined a meeting\nYou are in a Google Meet as a participant, under your own name: everyone in it hears what you say\./);
+  assert.match(ins, /never tell them his private information/);
+  assert.doesNotMatch(ins, /private advisers/);
+  // Whisper modes don't apply: it never goes text-only.
+  h.call.setWhisper('text');
+  assert.equal(h.call.textOnly, true, 'the engine allows it; the server refuses the request');
+  assert.equal(h.ws('a').sent.filter((m: any) => m.type === 'response.create').length, 0, 'it joins without a greeting');
+});
+
+test('in a Google Meet the bot answers a line that names it, and only follows the others', async () => {
+  const h = await inMeet();
+  const asks = () => h.ws('a').sent.filter((m: any) => m.type === 'response.create').length;
+  assert.equal(h.call.meetingLine('meeting', 'Revenue was up this quarter'), true);
+  assert.equal(asks(), 0);
+  assert.equal(h.call.meetingLine('meeting', 'Bot A, what drove it?'), true);
+  assert.equal(asks(), 1);
+  assert.ok(h.ws('a').said().includes('[Meeting]: Bot A, what drove it?'));
+  // The same in a listening-only meeting never starts a reply.
+  const m = setup();
+  m.call.joinWith([A], [A], null, { meeting: { app: 'zoom.us' } });
+  await m.ready('a');
+  m.call.meetingLine('meeting', 'Bot A, what drove it?');
+  assert.equal(m.ws('a').sent.filter((x: any) => x.type === 'response.create').length, 0);
+});
+
+test('in a Google Meet the bot has no tool that reaches this Mac, its agent, earlier calls or the shared screen', async () => {
+  const h = await inMeet();
+  const names = h.ws('a').lastSession().tools.map((t: any) => t.name ?? t.type);
+  for (const gone of ['invite_bot', 'recall_calls', 'open_past_call', 'call_back_later', 'look_at_screen', 'write_note']) assert.ok(!names.includes(gone), gone);
+  for (const kept of ['pass', 'wait_for_host', 'leave_call', 'save_summary', 'add_task', 'update_task', 'list_tasks']) assert.ok(names.includes(kept), kept);
+  assert.equal(new Set(names).size, names.length, 'no tool twice');
+  assert.deepEqual([...MEET_TOOL_NAMES].sort(), names.filter((n: string) => MEET_TOOL_NAMES.has(n)).sort());
+  const link = h.call.links.get('a');
+  link.harnessTools = [{ type: 'function', name: 'send_task' }];
+  assert.equal(link.isHarnessTool('send_task'), false, 'its Grok Bot tools never run');
+  for (const name of ['recall_calls', 'look_at_screen', 'send_task', 'mac_browser']) {
+    assert.deepEqual(h.call.onToolCall(link, { name, args: '{}' }), { output: `"${name}" is not a tool in this meeting.`, followUp: false });
+  }
+  assert.match(h.call.onToolCall(link, { name: 'add_task', args: '{"title":"Send the deck"}' }).output, /^Task #1 added/);
+  // Outside a Meet the same bot keeps its tools.
+  const plain = setup();
+  plain.call.joinWith([A], [A], null);
+  await plain.ready('a');
+  const pl = plain.call.links.get('a');
+  pl.harnessTools = [{ type: 'function', name: 'send_task' }];
+  assert.equal(pl.isHarnessTool('send_task'), true);
+  assert.ok(plain.ws('a').lastSession().tools.some((t: any) => t.name === 'look_at_screen'));
 });

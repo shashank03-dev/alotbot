@@ -183,7 +183,7 @@ final class MeetingAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             throw MeetingError.message("Alotbot needs Screen & System Audio Recording to hear the meeting. Allow it in System Settings › Privacy & Security, then quit and reopen Alotbot.")
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-        guard let target = content.applications.first(where: { $0.processID == app.pid }) ?? content.applications.first(where: { $0.bundleIdentifier == app.bundleId }) else {
+        guard let target = content.applications.first(where: { $0.processID == app.pid }) ?? content.applications.first(where: { !app.bundleId.isEmpty && $0.bundleIdentifier == app.bundleId }) else {
             throw MeetingError.message("\(app.name) isn't running any more. Open the meeting, then try again.")
         }
         guard let display = content.displays.first else { throw MeetingError.message("No display was found to capture from.") }

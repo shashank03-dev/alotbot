@@ -265,7 +265,8 @@ struct ShareTray: View {
     }
 }
 
-/// While the call listens to a meeting: how bots whisper, and hold to talk to them.
+/// While the call listens to a meeting: how bots whisper (or, for a bot in a Google Meet, how its join is going), and
+/// hold to talk to them.
 struct MeetingControls: View {
     @ObservedObject var model: AppModel
     let meeting: MeetingState
@@ -273,8 +274,12 @@ struct MeetingControls: View {
         HStack(spacing: 10) {
             Image(systemName: "person.3.fill").font(.system(size: 11)).foregroundStyle(Theme.secondary)
             Text(meeting.app).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text).lineLimit(1)
-            PillMenu(title: "Whispers", options: [false, true], label: { $0 ? "Whisper aloud (headphones)" : "Whisper in text" }, selected: meeting.aloud) { aloud in
-                Task { await model.setWhisperAloud(aloud) }
+            if meeting.meet == true {
+                Text(meeting.status ?? "").font(.system(size: 12)).foregroundStyle(Theme.secondary).lineLimit(2)
+            } else {
+                PillMenu(title: "Whispers", options: [false, true], label: { $0 ? "Whisper aloud (headphones)" : "Whisper in text" }, selected: meeting.aloud) { aloud in
+                    Task { await model.setWhisperAloud(aloud) }
+                }
             }
             Spacer(minLength: 4)
             Text(model.talkHeld ? "Talking to bots" : "Hold to talk")

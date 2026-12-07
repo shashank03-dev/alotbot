@@ -25,6 +25,7 @@ import { ActionStore } from '../actions.ts';
 import { CallActions } from '../dispatch.ts';
 import { JobWatcher } from '../jobs.ts';
 import { STATUSES, TaskBoard, TaskError, type TaskStatus } from './tasks.ts';
+import { MEET_APP, MeetBot, type MeetDeps, meetProfile, parseMeetLink } from './meet.ts';
 
 export const PROTOCOL_VERSION = 1;
 /** Bot audio is scheduled this far ahead, so it reaches the app before it is due. */
@@ -57,6 +58,10 @@ export interface OverlayOptions {
   incomingClock?: { now: () => number; setTimer: (fn: () => void, ms: number) => unknown; clearTimer: (t: unknown) => void };
   /** The Mac's time zone (default: the system's). */
   zone?: () => string;
+  /** Where a Google Meet bot's settings are read (default: process.env). */
+  env?: Record<string, string | undefined>;
+  /** The Google Meet bot's browser and clock (tests give fakes). */
+  meet?: MeetDeps;
 }
 
 /** What incoming calls need to know about an action. */
@@ -130,6 +135,14 @@ export function parseMeeting(raw: unknown): MeetingInfo | null {
   if (!app || app.length > 100) throw new ClientError('meeting.app must name the meeting app (up to 100 characters)');
   if (r.consent !== true) throw new ClientError('Confirm that the people in the meeting know it is being transcribed.');
   return { app };
+}
+
+/** The Google Meet a bot joins as a participant, from the app: its link, and the host's confirmation that the people in it know. */
+export function parseMeet(raw: unknown): string {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new ClientError('meet must be an object');
+  const r = raw as Record<string, unknown>;
+  if (r.consent !== true) throw new ClientError('Confirm that the people in the meeting know a bot is joining and that it is transcribed.');
+  return parseMeetLink(r.url);
 }
 
 /** The window or display shared with the bots, from the app. Password managers are never shared. */
@@ -260,6 +273,8 @@ export function createOverlayServer(opts: OverlayOptions) {
     screenAt = 0;
     /** Numbers each screen share, so a late read from the one before is told apart. */
     shareId = 0;
+    /** The bot in a Google Meet, from the start of its join until it leaves. */
+    meet: MeetBot | null = null;
     /** This call's log (logs/call-<time>.jsonl), open while the call is. */
     log: CallLog | null = null;
     mic = new MicStats(0);
@@ -432,6 +447,7 @@ export function createOverlayServer(opts: OverlayOptions) {
         case 'bots':
           return { bots: await this.refreshBots() };
         case 'join':
+          if (m.meet !== undefined && m.meet !== null) return this.joinMeet(m.botIds, parseMeet(m.meet));
           return this.join(m.botIds, m.continueFrom, null, parseMeeting(m.meeting));
         case 'meetingLine': {
           const call = this.inCall();
@@ -472,6 +488,7 @@ export function createOverlayServer(opts: OverlayOptions) {
         case 'setWhisper': {
           const call = this.inCall();
           if (call.kind !== 'meeting') throw new ClientError('this call is not listening to a meeting');
+          if (call.context.meeting?.meet) throw new ClientError('a bot in a Google Meet always speaks to the meeting');
           if (m.mode !== 'text' && m.mode !== 'voice') throw new ClientError('mode must be text or voice');
           call.setWhisper(m.mode);
           return { whisper: m.mode };
@@ -683,6 +700,45 @@ export function createOverlayServer(opts: OverlayOptions) {
       }
     }
 
+    /**
+     * One bot joins a Google Meet as a participant; once it is in, the call starts around it. Replies with the bot
+     * browser's process id, for the app to hear the meeting. A failed join closes the browser and says why.
+     */
+    async joinMeet(raw: unknown, url: string) {
+      if (this.call || this.joining) throw new ClientError('already in a call');
+      if (!Array.isArray(raw) || raw.length !== 1 || typeof raw[0] !== 'string') throw new ClientError('Pick exactly one bot to join a Google Meet.');
+      const meet = new MeetBot(meetProfile(opts.env ?? process.env, opts.dataDir), opts.meet);
+      this.joining = true;
+      this.meet = meet;
+      meet.onStatus = (s) => {
+        if (this.call) this.call.meetStatus = s;
+      };
+      meet.onEnded = (why) => {
+        this.meet = null;
+        if (this.call?.phase === 'in-call') this.call.meetingEnded(why);
+      };
+      try {
+        return await this.enterMeet(meet, raw[0], url);
+      } finally {
+        this.joining = false;
+      }
+    }
+
+    private async enterMeet(meet: MeetBot, botId: string, url: string) {
+      try {
+        const bot = (await grok.listBots()).find((b) => b.id === botId);
+        if (!bot) throw new NotFoundError(`No Grok Bot with id ${botId}.`);
+        const pid = await meet.join(url, bot.name);
+        const started = await this.startCall([bot.id], null, null, { app: MEET_APP, meet: true });
+        this.call!.meetStatus = meet.status;
+        return { ...started, meetPid: pid };
+      } catch (err) {
+        this.meet = null;
+        await meet.leave();
+        throw err;
+      }
+    }
+
     private async startCall(raw: string[], continueFrom: unknown, opening: CallOpening | null, meeting: MeetingInfo | null) {
       const continued = continueFrom === undefined || continueFrom === null ? null : this.libraryGet(str(continueFrom, 'continueFrom')).call;
       const all = await grok.listBots();
@@ -718,6 +774,8 @@ export function createOverlayServer(opts: OverlayOptions) {
         audio: {
           now: () => clock() + AUDIO_LEAD_S,
           play: (samples: Float32Array, when: number) => {
+            // A bot in a Google Meet speaks there, not on this Mac's speakers.
+            if (this.meet?.live) return this.meet.play(samples, when, clock());
             const id = ++this.audioId;
             if (this.ws.readyState === WebSocket.OPEN) this.ws.send(encodeBotAudio(id, when, samples));
             return { stop: () => this.send({ t: 'stopAudio', id }) };
@@ -814,6 +872,8 @@ export function createOverlayServer(opts: OverlayOptions) {
     }
 
     stopCall() {
+      void this.meet?.leave();
+      this.meet = null;
       const ended = this.call;
       for (const id of ended?.links.keys() ?? []) {
         actions.callEnded(id);

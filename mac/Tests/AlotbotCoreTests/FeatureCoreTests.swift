@@ -329,6 +329,13 @@ import Testing
         #expect(!MeetingState(app: "a", whisper: "text").aloud)
     }
 
+    @Test func aBotInAGoogleMeetComesWithItsJoinStatus() throws {
+        let base = #""phase":"in-call","muted":false,"userSpeaking":false,"waitingForHost":false,"focus":null,"bots":[],"live":null,"linesSeq":0,"tasksVersion":0"#
+        guard case let .view(v) = try ServerMessage.decode(#"{"t":"view","view":{\#(base),"meeting":{"app":"Google Meet","whisper":"voice","meet":true,"status":"Lost the meeting: rejoining (1 of 3)…"}}}"#) else { Issue.record("not a view"); return }
+        #expect(v.meeting == MeetingState(app: "Google Meet", whisper: "voice", meet: true, status: "Lost the meeting: rejoining (1 of 3)…"))
+        #expect(MeetingState(app: "zoom.us", whisper: "text").meet == nil)
+    }
+
     @Test func leaveResultCarriesTheLibraryIdWhenThereIsOne() throws {
         let new = try JSONDecoder().decode(LeaveResult.self, from: Data(#"{"file":"call-1.md","id":"call-1","summary":"S","decisions":["D"],"actionItems":[]}"#.utf8))
         #expect(new.id == "call-1" && new.decisions == ["D"])

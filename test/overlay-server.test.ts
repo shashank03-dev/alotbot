@@ -8,7 +8,7 @@ import { after, afterEach, test } from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { USER } from '../public/core.js';
 import { AuthStore } from '../src/auth.ts';
-import { actionView, AUDIO_LEAD_S, createOverlayServer, logArgs, parseMeeting, parseScreenSource, SCREEN_MIN_MS, ownScreenshot, decodeMic, defaultOpenSocket, encodeBotAudio, MSG, upgradeAllowed } from '../src/overlay/server.ts';
+import { actionView, AUDIO_LEAD_S, createOverlayServer, logArgs, parseMeet, parseMeeting, parseScreenSource, SCREEN_MIN_MS, ownScreenshot, decodeMic, defaultOpenSocket, encodeBotAudio, MSG, upgradeAllowed } from '../src/overlay/server.ts';
 import { OverlayStore } from '../src/overlay/store.ts';
 import { FakeSocket, flush, hostSays, reply } from './overlay-fakes.ts';
 import { mock, sendJson, type Mock } from './helpers.ts';
@@ -1531,4 +1531,143 @@ test('the live case: a call back set with its job, "on it" during the call, the 
   (h as any).holdJobs(false);
   const ring = (await rang).ringing;
   assert.deepEqual([ring.source, ring.reason], ['callback', 'The top story Result: Result: relay the top story']);
+});
+
+// ---------- a bot in a Google Meet ----------
+
+const MEET = 'https://meet.google.com/abc-defg-hij';
+const SCREEN = {
+  in: { url: MEET, text: '', labels: ['Leave call'] },
+  lobby: { url: MEET, text: 'Asking to be let in…', labels: [] },
+  cant: { url: MEET, text: "You can't join this video call", labels: [] },
+  removed: { url: MEET, text: "You've been removed from the meeting", labels: [] },
+};
+
+/** A fake bot browser: one page showing `screen`, on a fake clock that moves as the bot waits. */
+function fakeMeet(screen: { url: string; text: string; labels: string[] } = SCREEN.in) {
+  const page = {
+    screen,
+    closed: false,
+    evals: [] as string[],
+    /** While set, opening the page waits for it. */
+    gate: null as Promise<void> | null,
+    async goto() { await page.gate; },
+    async evaluate(js: string) {
+      page.evals.push(js);
+      return js.startsWith('({ url') ? page.screen : undefined;
+    },
+    async fill() {},
+    async click() {},
+    on() {},
+    isClosed: () => page.closed,
+    async close() { page.closed = true; },
+  };
+  const ctx = {
+    closed: 0,
+    launched: [] as string[],
+    onClose: null as (() => void) | null,
+    pages: () => [page],
+    async newPage() { return page; },
+    async addInitScript() {},
+    on(_e: string, fn: () => void) { ctx.onClose = fn; },
+    async close() { ctx.closed++; },
+  };
+  let t = 0;
+  const deps = {
+    launch: async (profile: string) => { ctx.launched.push(profile); return ctx; },
+    pidOf: async () => 4242,
+    sleep: (ms: number) => { t += ms; return new Promise<void>((r) => setImmediate(r)); },
+    now: () => t,
+  };
+  return { page, ctx, deps };
+}
+
+test('parseMeet needs an object, the host\'s confirmation, and a Meet link', () => {
+  assert.equal(parseMeet({ url: 'abc-defg-hij', consent: true }), MEET);
+  for (const [raw, why] of [
+    ['x', /meet must be an object/],
+    [null, /meet must be an object/],
+    [[MEET], /meet must be an object/],
+    [{ url: MEET }, /Confirm that the people in the meeting know a bot is joining/],
+    [{ url: 'https://zoom.us/j/1', consent: true }, /Paste a Google Meet link/],
+  ] as [unknown, RegExp][]) assert.throws(() => parseMeet(raw), why);
+});
+
+test('a bot joins a Google Meet: its pid comes back, it speaks into the page, the view shows how it is going, and leaving closes its browser', async () => {
+  const m = fakeMeet();
+  const h = await start(true, 5, [], {}, { meet: m.deps as any, env: {} });
+  const c = await connect(h);
+  await c.fails('join', { botIds: ['a'], meet: { url: MEET } }, /Confirm that the people in the meeting know/);
+  await c.fails('join', { botIds: ['a'], meet: { url: 'https://evil.com/x', consent: true } }, /Paste a Google Meet link/);
+  await c.fails('join', { botIds: ['a', 'b'], meet: { url: MEET, consent: true } }, /Pick exactly one bot/);
+  await c.fails('join', { botIds: [], meet: { url: MEET, consent: true } }, /Pick exactly one bot/);
+  await c.fails('join', { botIds: [5], meet: { url: MEET, consent: true } }, /Pick exactly one bot/);
+  await c.fails('join', { botIds: 'a', meet: { url: MEET, consent: true } }, /Pick exactly one bot/);
+  await c.fails('join', { botIds: ['zz'], meet: { url: MEET, consent: true } }, /No Grok Bot with id zz/);
+  assert.equal(m.ctx.launched.length, 0, 'no browser for a refused join');
+  (h as any).expect(['a']);
+  assert.deepEqual(await c.ok('join', { botIds: ['a'], meet: { url: 'abc-defg-hij', consent: true } }), { joined: ['a'], meetPid: 4242 });
+  assert.deepEqual(m.ctx.launched, [path.join(h.dir, 'meet-profile')]);
+  await c.fails('join', { botIds: ['a'], meet: { url: MEET, consent: true } }, /already in a call/);
+  await readyBots(h, ['a']);
+  const view = await c.next((x) => x.t === 'view' && x.view.meeting?.meet, true);
+  assert.deepEqual(view.view.meeting, { app: 'Google Meet', whisper: 'voice', meet: true, status: 'In the meeting' });
+  await c.fails('setWhisper', { mode: 'text' }, /always speaks to the meeting/);
+  assert.deepEqual(await c.ok('meetingLine', { who: 'meeting', text: 'Bot A, are you there?' }), { kept: true });
+  // Its voice goes into the meeting page, not to this Mac's speakers.
+  reply(h.sockets.get('a')!, 'Yes, I am here.', [], 0.5);
+  for (let i = 0; i < 100 && !m.page.evals.some((e) => e.includes('__alotbot.play(')); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(m.page.evals.some((e) => e.includes('__alotbot.play(1, ') && e.endsWith(`, ${100 + AUDIO_LEAD_S}, 100)`)));
+  assert.equal(c.bins.length, 0);
+  // Lost and rejoined: the view follows.
+  let open!: () => void;
+  m.page.gate = new Promise((r) => (open = r));
+  m.page.screen = { url: MEET, text: 'You left the meeting', labels: [] };
+  await c.next((x) => x.t === 'view' && /rejoining \(1 of 3\)/.test(x.view.meeting?.status ?? ''), true);
+  m.page.screen = SCREEN.in;
+  open();
+  await c.next((x) => x.t === 'view' && x.view.meeting?.status === 'In the meeting', true);
+  // Removed: the call hears why, and the bot's voice comes back to this Mac.
+  m.page.screen = SCREEN.removed;
+  await c.next((x) => x.t === 'view' && x.view.meeting?.status === 'Someone removed the bot from the meeting.', true);
+  assert.equal(m.ctx.closed, 1);
+  assert.ok(h.sockets.get('a')!.said().some((t: string) => /Someone removed the bot from the meeting\. Tell Shashank aloud/.test(t)));
+  await c.ok('leave');
+  assert.equal(m.ctx.closed, 1, 'closed once');
+});
+
+test('a Google Meet join that fails says why, closes the browser and frees the app to join again; so does the app going away mid-join', async () => {
+  const bad = fakeMeet(SCREEN.cant);
+  const h = await start(true, 5, [], {}, { meet: bad.deps as any }); // its settings from process.env
+  const c = await connect(h);
+  await c.fails('join', { botIds: ['a'], meet: { url: MEET, consent: true } }, /Google Meet says the bot can't join this call/);
+  assert.equal(bad.ctx.closed, 1);
+  (h as any).expect(['a']);
+  await c.ok('join', { botIds: ['a'] });
+  await c.ok('leave');
+  // The window closed while waiting to be let in (the clock stands still, so the wait doesn't run out first).
+  bad.page.screen = SCREEN.lobby;
+  bad.deps.now = () => 0;
+  bad.ctx.onClose = null;
+  const closing = c.op('join', { botIds: ['a'], meet: { url: MEET, consent: true } });
+  for (let i = 0; i < 200 && !bad.ctx.onClose; i++) await new Promise((r) => setImmediate(r));
+  await c.fails('join', { botIds: ['a'] }, /already in a call/);
+  bad.ctx.onClose!();
+  const r = await closing;
+  assert.equal(r.ok, false);
+  assert.match(r.error, /The bot's browser was closed/);
+  // The app goes away while the bot waits in the lobby: its browser closes.
+  const lobby = fakeMeet(SCREEN.lobby);
+  lobby.deps.now = () => 0;
+  const h2 = await start(true, 5, [], {}, { meet: lobby.deps as any, env: {} });
+  const c2 = await connect(h2);
+  void c2.op('join', { botIds: ['a'], meet: { url: MEET, consent: true } });
+  for (let i = 0; i < 200 && !lobby.page.evals.length; i++) await new Promise((r) => setTimeout(r, 2));
+  c2.ws.close();
+  for (let i = 0; i < 200 && !lobby.ctx.closed; i++) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(lobby.ctx.closed, 1);
+  // A bad profile setting is refused before anything opens.
+  const h3 = await start(true, 5, [], {}, { meet: lobby.deps as any, env: { ALOTBOT_MEET_PROFILE: 'relative' } });
+  const c3 = await connect(h3);
+  await c3.fails('join', { botIds: ['a'], meet: { url: MEET, consent: true } }, /ALOTBOT_MEET_PROFILE must be the full path/);
 });

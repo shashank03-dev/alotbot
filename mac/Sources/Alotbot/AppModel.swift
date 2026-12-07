@@ -355,22 +355,27 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    /// Starts a call: audio first, then the backend's join request (`op` with `args`). False if it didn't start.
+    struct Started: Decodable {
+        let joined: [String]
+        /// A bot that joined a Google Meet: its browser, whose sound is the meeting.
+        let meetPid: Int32?
+    }
+
+    /// Starts a call: audio first, then the backend's join request (`op` with `args`). Nil if it didn't start.
     @discardableResult
-    private func startCall(_ what: String, op: String, args: [String: Any]) async -> Bool {
-        guard !joining else { return false }
+    private func startCall(_ what: String, op: String, args: [String: Any]) async -> Started? {
+        guard !joining else { return nil }
         joining = true
         defer { joining = false }
-        guard await startAudio() else { return false }
-        struct R: Decodable { let joined: [String] }
-        guard let _: R = await attempt(what, { try await backend.request(op, args) }) else {
+        guard await startAudio() else { return nil }
+        guard let started: Started = await attempt(what, { try await backend.request(op, args) }) else {
             audio.stop()
-            return false
+            return nil
         }
         mode = .pill
         overlayShown = true
         await refreshTasks()
-        return true
+        return started
     }
 
     func join() async {
@@ -450,10 +455,28 @@ final class AppModel: ObservableObject {
         // Your mic belongs to the meeting from the start; hold the talk key to speak to the bots.
         micRouter.set(route: .meeting, meeting: session)
         AppLog.write("meeting: \(app.name) with \(botIds.count) bot(s)")
-        guard await startCall("Couldn't start listening", op: "join", args: ["botIds": botIds, "meeting": ["app": app.name, "consent": true] as [String: Any]]) else {
+        guard await startCall("Couldn't start listening", op: "join", args: ["botIds": botIds, "meeting": ["app": app.name, "consent": true] as [String: Any]]) != nil else {
             micRouter.set(route: .bots, meeting: nil)
             return
         }
+        await listen(session)
+    }
+
+    /// One bot joins the Google Meet at `link` as a participant: everyone in it hears the bot. The meeting is heard and
+    /// transcribed on this Mac as for any meeting, from the bot's own browser.
+    func joinMeet(link: String, botId: String, consent: Bool) async {
+        guard consent else { show("Confirm that the people in the meeting know a bot is joining and that it is transcribed."); return }
+        AppLog.write("meet: joining with 1 bot")
+        guard let started = await startCall("Couldn't join the Google Meet", op: "join", args: ["botIds": [botId], "meet": ["url": link, "consent": true] as [String: Any]]) else { return }
+        guard let pid = started.meetPid else { show("The bot joined, but its browser can't be heard."); await leave(); return }
+        let session = MeetingSession(app: MeetingApp(name: "Google Meet", bundleId: "", pid: pid), send: { [weak self] who, text in self?.meetingLine(who, text) },
+                                     problem: { [weak self] in self?.show($0) }, ended: { [weak self] in self?.meetingEnded($0) }, lost: { [weak self] in self?.stick($0) })
+        micRouter.set(route: .meeting, meeting: session)
+        await listen(session)
+    }
+
+    /// Starts hearing the meeting of the call that just started; the call ends if it can't be heard.
+    private func listen(_ session: MeetingSession) async {
         do {
             try await session.start()
             meeting = session

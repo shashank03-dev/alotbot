@@ -110,6 +110,7 @@ struct MenuBarView: View {
                 .disabled(model.picked.isEmpty || model.joining)
                 .padding(.top, 10)
                 MeetingStartView(model: model)
+                MeetJoinView(model: model)
             }
         }
     }

@@ -30,6 +30,7 @@ A group voice call with your own Grok Bots, as a native Mac app.
 - **Look at your Mac**: with your permission, bots can read an app window you name (even in the background or on another Space), files or one folder you allow, or a dedicated browser profile.
 - **Call history the bots remember**: every call and meeting is saved and searchable. Bots look up earlier calls themselves ("what did we decide about pricing?"), every summary records the decisions made, and you can continue any earlier call with the bots you choose.
 - **Bots call you**: standing calls (for example a weekday standup at 9:30 with an agenda), call backs a bot promises during a call, and a call when a job from an ended call finishes or needs your OK. Quiet hours, do not disturb and missed calls included.
+- **A bot in your Google Meet**: one bot joins a Google Meet from its link as a participant everyone hears, follows the talk and answers when someone says its name. See [A bot in a Google Meet](#a-bot-in-a-google-meet).
 - **Your bots in your meetings**: they follow a Zoom, Teams, Meet, FaceTime or other meeting, transcribed on this Mac, and whisper to you in text (or aloud on headphones). Nobody in the meeting hears them. Hold ⌥Space to talk to them.
 - **Share your screen**: share a window or your whole screen; the bots read its text, get what changed with each thing you say, and can look at all of it.
 
@@ -172,6 +173,35 @@ Set `PORT=9000` (or `HOST=localhost`) in the environment or a `.env` file to cha
 - A line of yours that repeats what the meeting said in the last 15 seconds is the meeting's sound in your mic and is dropped. More than 120 meeting lines a minute are dropped (and said once on the timeline).
 - The meeting is saved and searchable as a *meeting*, with its summary, decisions and action items.
 
+### A bot in a Google Meet
+
+One bot joins a Google Meet as a participant: everyone in the meeting hears it. Google has no public API or SDK for bots in Meet, so the bot joins the way a person does, in its own Chrome window that Alotbot drives with Playwright.
+
+**Setup (once)**
+
+1. Install [Google Chrome](https://www.google.com/chrome/) (Microsoft Edge also works; without either, Playwright's Chromium is tried, but Google may refuse sign-in there). The window is visible, not headless: Meet may turn away headless browsers, and the Mac hears the meeting from that window's sound.
+2. Decide whether the bot joins signed in or as a guest.
+   - **As a guest** (nothing to set up): it asks to join under the bot's name, and someone in the meeting lets it in. This only works in meetings that allow guests.
+   - **Signed in to a Google account** (needed for meetings that don't allow guests): use a separate Google account for the bot, never your own. Run `npm run meet:signin`, sign in in the window that opens, then close it. If Google says the browser may not be secure, open Chrome yourself on the same profile and sign in there: `open -na "Google Chrome" --args --user-data-dir="<profile folder>"` (`npm run meet:signin` prints the folder).
+3. Optional: set `ALOTBOT_MEET_PROFILE` to the full path of the bot's Chrome profile folder. The default is `meet-profile` in the app's data folder (`~/Library/Application Support/Alotbot/meet-profile`). The Mac app reads settings from `~/Library/Application Support/Alotbot/.env`; `npm run start:overlay` and `npm run meet:signin` also read `.env` in the repo. See [`.env.example`](.env.example). No other credential is needed, and the profile folder holds the bot's Google sign-in, so keep it private and never commit it.
+4. Allow Screen & System Audio Recording and Speech Recognition for Alotbot, as for *Listen to a meeting*.
+
+**Joining**
+
+- In the menu, tick exactly one bot, open *Join a Google Meet*, paste the link (or just the code, `abc-defg-hij`), confirm that the people in the meeting know a bot is joining and that it is transcribed, and press *Join with <bot>*.
+- The bot's window opens Meet in English, types the bot's name if it isn't signed in, turns its camera off, and asks to join. It waits up to 2 minutes for someone to let it in.
+- The meeting's sound is captured from the bot's window with ScreenCaptureKit and transcribed on this Mac, exactly as in *Listen to a meeting*. The bot's voice goes into the meeting through a microphone made inside that page (the page's microphone request gets a stream of the bot's voice), not through your speakers. You see what it says in the call window.
+- The bot follows the meeting silently and answers aloud when a meeting line has its name in it. You can also tell it something: hold ⌥Space (or *Hold to talk*); its answer goes to the whole meeting.
+- **What the bot can do there**: anyone in the meeting can talk to it, so in a Google Meet the bot has no tool that reaches this Mac, its Grok Bot agent, your earlier calls or your shared screen. It can talk, search the web, and add the meeting's action items to the task list.
+- The pill shows how the join is going (*In the meeting*, *Lost the meeting: rejoining (1 of 3)…*).
+
+**When Google says no, or the meeting drops**
+
+- A sign-in wall, "You can't join this video call", a robot check (captcha), being refused at the door, or nobody letting the bot in within 2 minutes ends the join at once, closes the bot's window, and says what to do.
+- A page that won't load, Google limiting joins, or a page that stops answering is tried again up to 3 times, waiting 2 then 4 seconds.
+- In the meeting, the page is checked every 2 seconds. If Meet shows it lost the connection for about 10 seconds, the bot left, the page crashed or stopped answering, the bot rejoins (with the same retries), up to 3 times per meeting. Being removed ends it. When it gives up or is removed, the bot's window closes, the call is told why, and the bot says so to you aloud.
+- Leaving the call, quitting Alotbot or a failed join leaves the meeting and closes the bot's browser and its processes.
+
 ## Sharing your screen
 
 - The share button in the pill lists your windows and displays. While you share, the Mac reads the shared window every 2 seconds (Apple's on-device text recognition), and sends the text when it changed (a ticking clock or the cursor don't count).
@@ -188,6 +218,7 @@ Set `PORT=9000` (or `HOST=localhost`) in the environment or a `.env` file to cha
 - **No turn limit means bots can talk for a long time** if none of them uses `pass` or `wait_for_host` and they don't repeat themselves. Each turn uses your plan. Say "stop" or press Esc to cut them off.
 - **Closing the tab doesn't save the call.** Only *Leave* writes the summary and saves it.
 - **Meeting transcripts are speech-to-text of mixed audio**: speakers are not told apart, and words can be wrong. The meeting must be playing through this Mac.
+- **A bot in a Google Meet drives Meet's web page.** It reads Meet's screens by their English words and buttons, so a change to Meet's page can break joining until Alotbot is updated. Google may also block or challenge automated browsers; the bot then stops with the reason. It answers only when its name is heard, and speech-to-text can mishear names. Only one bot joins, and you can't stop a join that is waiting to be let in: it gives up after 2 minutes.
 - **Screen sharing is text**: the bots read the screen's text, not its pictures, unless an agent opens the screenshot.
 - **Calls to you need Alotbot running**: nothing rings while it is quit.
 - **Name matching is simple.** "Name a bot" works when the transcript contains the bot's name. If speech-to-text mishears it, the bot that was listening answers instead.
@@ -244,6 +275,7 @@ src/                  backend (TypeScript, run directly by Node)
   memory.ts           saved calls and the memory the next call starts from
   overlay/library.ts  call history: the searchable index of saved calls
   overlay/incoming.ts standing calls, call backs and rings; overlay/zoned.ts the time-zone math
+  overlay/meet.ts     a bot in a Google Meet: its browser, joining, retries and rejoins, and its voice into the page
 public/
   core.js             call engine: voice sessions, turn-taking, interrupting, tasks, summary, timeline
   app.js, index.html  the browser version's page
@@ -255,7 +287,7 @@ mac/
   build-app.sh, test.sh build and test the app; release.sh publishes a release from this Mac
   tools/                scripts that made the avatar data file and the app icon
 test/                 Node tests with fake backends
-scripts/              install.sh (the one-line install), and live checks against a real account (see below)
+scripts/              install.sh (the one-line install), meet-signin.ts (signs the Google Meet bot in), and live checks against a real account (see below)
 docs/                 design notes, research and test results
 ```
 
